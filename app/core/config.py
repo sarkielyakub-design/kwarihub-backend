@@ -1,10 +1,12 @@
 
 from typing import Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+
     # ==========================
     # Application
     # ==========================
@@ -29,8 +31,6 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
-    # Set to false to temporarily disable email OTP verification.
-    # Set to true when SMTP email delivery is working.
     EMAIL_VERIFICATION_REQUIRED: bool = False
 
     # ==========================
@@ -45,9 +45,11 @@ class Settings(BaseSettings):
     # ==========================
     MAIL_HOST: str = "smtp.gmail.com"
     MAIL_PORT: int = 587
+
     MAIL_USERNAME: str
     MAIL_PASSWORD: str
     MAIL_FROM: str
+
     MAIL_FROM_NAME: str = "KWARIHUB"
 
     MAIL_TLS: bool = True
@@ -60,18 +62,34 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str = "redis://127.0.0.1:6379/0"
 
     # ==========================
-    # Monnify Payment Gateway
+    # Paystack Payment Gateway
     # ==========================
-    MONNIFY_BASE_URL: str = "https://sandbox.monnify.com"
-    MONNIFY_API_KEY: str
-    MONNIFY_SECRET_KEY: str
-    MONNIFY_CONTRACT_CODE: str
+    PAYSTACK_BASE_URL: str = "https://api.paystack.co"
+
+    PAYSTACK_SECRET_KEY: Optional[str] = None
+    PAYSTACK_PUBLIC_KEY: Optional[str] = None
 
     # ==========================
-    # Payment
+    # Monnify Configuration
+    # Preserved for existing bank-account features
     # ==========================
-    PAYMENT_PROVIDER: str = "MONNIFY"
-    PAYMENT_EXPIRY_MINUTES: int = 30
+    MONNIFY_BASE_URL: str = "https://sandbox.monnify.com"
+
+    MONNIFY_API_KEY: Optional[str] = None
+    MONNIFY_SECRET_KEY: Optional[str] = None
+    MONNIFY_CONTRACT_CODE: Optional[str] = None
+
+    # ==========================
+    # Payment Settings
+    # ==========================
+    PAYMENT_PROVIDER: str = "PAYSTACK"
+
+    PAYMENT_EXPIRY_MINUTES: int = Field(
+        default=30,
+        ge=1,
+        le=1440,
+    )
+
     CURRENCY: str = "NGN"
 
     # ==========================
@@ -88,12 +106,13 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: Optional[str] = None
 
     # ==========================
-    # Settings
+    # Pydantic Settings
     # ==========================
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        case_sensitive=True,
     )
 
 

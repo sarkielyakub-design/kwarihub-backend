@@ -1,43 +1,222 @@
+
+"""KWARIHUB - Paystack Payment Service."""
+
+import json
+import logging
+
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 
+from app.core.config import settings
 from app.modules.orders.models import Order, OrderStatus
 from app.modules.payments.models import Payment, PaymentStatus
-from app.modules.payments.monnify import MonnifyClient
+from app.modules.payments.paystack import (
+    PaystackClient,
+    PaystackError,
+)
 from app.modules.payments.repository import PaymentRepository
 from app.modules.payments.schemas import (
     InitializePaymentResponse,
     VerifyPaymentResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class PaymentService:
     """
-    KWARIHUB Payment Service
+    KWARIHUB Paystack Payment Service.
 
-    Handles:
-    - Payment initialization
-    - Existing payment reuse
-    - Monnify transaction verification
-    - Payment status updates
-    - Order status synchronization
-    - Payment amount validation
+    Responsibilities:
+    - Initialize Paystack transactions.
+    - Reuse valid pending checkout sessions.
+    - Verify transactions directly with Paystack.
+    - Validate amount, currency and reference.
+    - Process signed Paystack webhook events.
+    - Synchronize payment and order statuses.
     """
 
     def __init__(
         self,
-        monnify: MonnifyClient,
+        paystack: PaystackClient,
         payment_repo: PaymentRepository,
     ):
-        self.monnify = monnify
+        self.paystack = paystack
         self.payment_repo = payment_repo
 
-    # ============================================================
+    # ==========================================================
+    # HELPERS
+    # ==========================================================
+
+    @staticmethod
+    def _expected_amount(payment: Payment) -> Decimal:
+        return Decimal(str(payment.amount)).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
+
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _is_expired(payment: Payment) -> bool:
+        if not payment.expires_at:
+            return False
+
+        expires_at = payment.expires_at
+
+        # Support databases that return naive timestamps.
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        return expires_at <= datetime.now(timezone.utc)
+
+    def _response(
+        self,
+        payment: Payment,
+        order: Order,
+        payment_status: str,
+    ) -> VerifyPaymentResponse:
+        return VerifyPaymentResponse(
+            payment_uuid=str(payment.uuid),
+            order_uuid=str(order.uuid),
+            order_number=order.order_number,
+            payment_reference=payment.reference,
+            transaction_reference=payment.transaction_reference,
+            amount=Decimal(str(payment.amount)),
+            currency=payment.currency,
+            payment_status=payment_status,
+            payment_method=payment.payment_method,
+            order_status=order.status.value,
+        )
+
+    def _validate_provider_transaction(
+        self,
+        payment: Payment,
+        result: dict,
+    ) -> str:
+        """
+        Validate Paystack transaction identity and amount.
+
+        Returns the normalized Paystack transaction status.
+        """
+
+        provider_reference = result.get("reference")
+
+        provider_status = str(
+            result.get("status", "")
+        ).lower()
+
+        provider_currency = str(
+            result.get("currency", "")
+        ).upper()
+
+        if provider_reference != payment.reference:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Paystack transaction reference mismatch.",
+            )
+
+        if provider_currency != payment.currency.upper():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Payment currency does not match the order.",
+            )
+
+        provider_amount = result.get("amount")
+
+        if provider_amount is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Paystack transaction amount is missing.",
+            )
+
+        try:
+            actual_kobo = int(provider_amount)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Paystack returned an invalid transaction amount.",
+            ) from exc
+
+        expected_kobo = self.paystack.to_kobo(
+            self._expected_amount(payment)
+        )
+
+        if actual_kobo != expected_kobo:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Verified payment amount does not match the order.",
+            )
+
+        return provider_status
+
+    async def _get_verified_provider_result(
+        self,
+        payment: Payment,
+    ) -> dict:
+        try:
+            return await self.paystack.verify_transaction(
+                payment.reference
+            )
+        except PaystackError as exc:
+            logger.exception(
+                "Paystack verification failed for %s",
+                payment.reference,
+            )
+
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Unable to verify payment with Paystack.",
+            ) from exc
+
+    async def _apply_provider_result(
+        self,
+        payment: Payment,
+        order: Order,
+        result: dict,
+    ) -> str:
+        """
+        Apply a verified Paystack result to local records.
+
+        This method does not commit. The calling operation
+        controls the database transaction.
+        """
+
+        provider_status = self._validate_provider_transaction(
+            payment,
+            result,
+        )
+
+        if provider_status == "success":
+            payment.status = PaymentStatus.SUCCESS
+            payment.payment_method = result.get("channel")
+            payment.transaction_reference = result.get("reference")
+            payment.paid_at = self._now()
+
+            order.status = OrderStatus.PAID
+
+            await self.payment_repo.update(payment)
+
+            return "PAID"
+
+        if provider_status in ("failed", "abandoned"):
+            payment.status = PaymentStatus.FAILED
+
+        elif self._is_expired(payment):
+            payment.status = PaymentStatus.EXPIRED
+
+        await self.payment_repo.update(payment)
+
+        return payment.status.value
+
+    # ==========================================================
     # INITIALIZE PAYMENT
-    # ============================================================
+    # ==========================================================
 
     async def initialize(
         self,
@@ -47,10 +226,6 @@ class PaymentService:
         customer_email: str,
         redirect_url: str,
     ) -> InitializePaymentResponse:
-
-        # --------------------------------------------------------
-        # VALIDATE ORDER
-        # --------------------------------------------------------
 
         if not order:
             raise HTTPException(
@@ -66,6 +241,9 @@ class PaymentService:
 
         order_amount = Decimal(
             str(order.total)
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
         )
 
         if order_amount <= Decimal("0.00"):
@@ -74,175 +252,135 @@ class PaymentService:
                 detail="Order amount must be greater than zero.",
             )
 
-        # --------------------------------------------------------
-        # CHECK EXISTING PAYMENT
-        # --------------------------------------------------------
-
-        existing_payment = (
-            await self.payment_repo.get_by_order_id(
-                order.id
-            )
+        existing_payment = await self.payment_repo.get_by_order_id(
+            order.id
         )
 
         if existing_payment:
 
-            # ----------------------------------------------------
-            # EXISTING PENDING PAYMENT
-            # ----------------------------------------------------
+            if existing_payment.status == PaymentStatus.SUCCESS:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This order has already been paid.",
+                )
 
-            if (
-                existing_payment.status
-                == PaymentStatus.PENDING
-                and existing_payment.checkout_url
-            ):
-                return InitializePaymentResponse(
-                    payment_reference=(
-                        existing_payment.reference
-                    ),
-                    checkout_url=(
-                        existing_payment.checkout_url
-                    ),
-                    transaction_reference=(
-                        existing_payment.transaction_reference
-                        or ""
-                    ),
-                    amount=Decimal(
-                        str(existing_payment.amount)
-                    ),
-                    currency=(
-                        existing_payment.currency
+            if existing_payment.provider != "PAYSTACK":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This order has an existing payment "
+                        "with another provider."
                     ),
                 )
 
-            # ----------------------------------------------------
-            # ALREADY PAID
-            # ----------------------------------------------------
+            if existing_payment.status == PaymentStatus.PENDING:
+                if self._is_expired(existing_payment):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "The previous payment session has expired. "
+                            "A new payment attempt requires a new order "
+                            "or an explicitly supported payment-attempt flow."
+                        ),
+                    )
 
-            if (
-                existing_payment.status
-                == PaymentStatus.SUCCESS
+                if existing_payment.checkout_url:
+                    return InitializePaymentResponse(
+                        payment_reference=existing_payment.reference,
+                        checkout_url=existing_payment.checkout_url,
+                        transaction_reference=(
+                            existing_payment.transaction_reference or ""
+                        ),
+                        amount=Decimal(
+                            str(existing_payment.amount)
+                        ),
+                        currency=existing_payment.currency,
+                    )
+
+            if existing_payment.status in (
+                PaymentStatus.FAILED,
+                PaymentStatus.EXPIRED,
+                PaymentStatus.CANCELLED,
             ):
                 raise HTTPException(
-                    status_code=400,
+                    status_code=409,
                     detail=(
-                        "This order has already been paid."
+                        "This order already has a failed or expired "
+                        "payment attempt. Create a new order to retry "
+                        "payment safely."
                     ),
                 )
-
-        # --------------------------------------------------------
-        # GENERATE KWARIHUB PAYMENT REFERENCE
-        # --------------------------------------------------------
 
         payment_reference = (
             f"KWH-{uuid4().hex[:16].upper()}"
         )
 
-        # --------------------------------------------------------
-        # PAYMENT EXPIRATION
-        # --------------------------------------------------------
+        expiry_minutes = settings.PAYMENT_EXPIRY_MINUTES
 
         expires_at = (
-            datetime.now(timezone.utc)
-            + timedelta(minutes=30)
+            self._now()
+            + timedelta(minutes=expiry_minutes)
         )
 
-        # --------------------------------------------------------
-        # INITIALIZE TRANSACTION WITH MONNIFY
-        # --------------------------------------------------------
-
-        result = (
-            await self.monnify.initialize_transaction(
+        try:
+            result = await self.paystack.initialize_transaction(
                 amount=order_amount,
-                customer_name=customer_name,
                 customer_email=customer_email,
                 payment_reference=payment_reference,
-                payment_description=(
-                    f"KWARIHUB Order "
-                    f"{order.order_number}"
-                ),
                 redirect_url=redirect_url,
+                metadata={
+                    "order_uuid": str(order.uuid),
+                    "order_number": order.order_number,
+                    "customer_name": customer_name,
+                },
             )
-        )
 
-        # --------------------------------------------------------
-        # READ MONNIFY RESPONSE
-        # --------------------------------------------------------
+        except PaystackError as exc:
+            logger.exception("Paystack initialization failed")
 
-        checkout_url = result.get(
-            "checkoutUrl"
-        )
-
-        transaction_reference = result.get(
-            "transactionReference"
-        )
-
-        if not checkout_url:
             raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Monnify did not return "
-                    "a checkout URL."
-                ),
-            )
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Unable to initialize Paystack payment.",
+            ) from exc
 
-        if not transaction_reference:
-            raise HTTPException(
-                status_code=502,
-                detail=(
-                    "Monnify did not return "
-                    "a transaction reference."
-                ),
-            )
-
-        # --------------------------------------------------------
-        # CREATE LOCAL PAYMENT
-        # --------------------------------------------------------
+        checkout_url = result["authorization_url"]
+        provider_reference = result["reference"]
 
         payment = Payment(
             order_id=order.id,
             user_id=order.buyer_id,
-            provider="MONNIFY",
+            provider="PAYSTACK",
             reference=payment_reference,
-            transaction_reference=(
-                transaction_reference
-            ),
+            transaction_reference=provider_reference,
             amount=order_amount,
-            currency="NGN",
+            currency=settings.CURRENCY,
             status=PaymentStatus.PENDING,
             checkout_url=checkout_url,
             expires_at=expires_at,
         )
 
-        await self.payment_repo.create(
-            payment
-        )
+        await self.payment_repo.create(payment)
 
-        # --------------------------------------------------------
-        # RESPONSE
-        # --------------------------------------------------------
+        # IMPORTANT:
+        # Do not commit here.
+        # OrderService owns the checkout database transaction.
 
         return InitializePaymentResponse(
             payment_reference=payment_reference,
             checkout_url=checkout_url,
-            transaction_reference=(
-                transaction_reference
-            ),
+            transaction_reference=provider_reference,
             amount=order_amount,
-            currency="NGN",
+            currency=settings.CURRENCY,
         )
 
-    # ============================================================
+    # ==========================================================
     # VERIFY PAYMENT
-    # ============================================================
+    # ==========================================================
 
     async def verify(
         self,
         payment_reference: str,
     ) -> VerifyPaymentResponse:
-
-        # --------------------------------------------------------
-        # VALIDATE REFERENCE
-        # --------------------------------------------------------
 
         if not payment_reference:
             raise HTTPException(
@@ -250,16 +388,8 @@ class PaymentService:
                 detail="Payment reference is required.",
             )
 
-        # --------------------------------------------------------
-        # FIND LOCAL PAYMENT
-        #
-        # Repository eagerly loads Payment.order.
-        # --------------------------------------------------------
-
-        payment = (
-            await self.payment_repo.get_by_reference(
-                payment_reference
-            )
+        payment = await self.payment_repo.get_by_reference_for_update(
+            payment_reference
         )
 
         if not payment:
@@ -268,351 +398,140 @@ class PaymentService:
                 detail="Payment not found.",
             )
 
-        # --------------------------------------------------------
-        # GET ASSOCIATED ORDER
-        # --------------------------------------------------------
+        if payment.provider != "PAYSTACK":
+            raise HTTPException(
+                status_code=409,
+                detail="This transaction does not belong to Paystack.",
+            )
 
         order = payment.order
 
         if not order:
             raise HTTPException(
                 status_code=404,
-                detail=(
-                    "Order associated with payment "
-                    "was not found."
-                ),
+                detail="Associated order was not found.",
             )
-
-        # --------------------------------------------------------
-        # ALREADY SUCCESSFUL
-        #
-        # Avoid calling Monnify repeatedly for a payment
-        # that has already been confirmed.
-        # --------------------------------------------------------
 
         if payment.status == PaymentStatus.SUCCESS:
+            await self.payment_repo.commit()
+            return self._response(payment, order, "PAID")
 
-            return VerifyPaymentResponse(
-                payment_uuid=str(
-                    payment.uuid
-                ),
-                order_uuid=str(
-                    order.uuid
-                ),
-                order_number=(
-                    order.order_number
-                ),
-                payment_reference=(
-                    payment.reference
-                ),
-                transaction_reference=(
-                    payment.transaction_reference
-                ),
-                amount=Decimal(
-                    str(payment.amount)
-                ),
-                currency=payment.currency,
-                payment_status="PAID",
-                payment_method=(
-                    payment.payment_method
-                ),
-                order_status=(
-                    order.status.value
-                ),
+        try:
+            result = await self._get_verified_provider_result(payment)
+
+            final_status = await self._apply_provider_result(
+                payment,
+                order,
+                result,
             )
 
-        # --------------------------------------------------------
-        # CHECK LOCAL EXPIRATION
-        # --------------------------------------------------------
+            await self.payment_repo.commit()
 
-        now = datetime.now(
-            timezone.utc
+            return self._response(
+                payment,
+                order,
+                final_status,
+            )
+
+        except Exception:
+            await self.payment_repo.rollback()
+            raise
+
+    # ==========================================================
+    # PAYSTACK WEBHOOK
+    # ==========================================================
+
+    async def process_paystack_webhook(
+        self,
+        *,
+        payment_reference: str,
+        webhook_payload: dict,
+    ) -> None:
+        """
+        Process a Paystack charge.success event.
+
+        The webhook signature is checked in the router.
+        This method independently verifies the transaction
+        with Paystack before updating the order.
+        """
+
+        if not payment_reference:
+            return
+
+        payment = await self.payment_repo.get_by_reference_for_update(
+            payment_reference
         )
 
-        if (
-            payment.expires_at
-            and payment.expires_at <= now
-            and payment.status
-            == PaymentStatus.PENDING
-        ):
-            payment.status = (
-                PaymentStatus.EXPIRED
+        if not payment:
+            logger.warning(
+                "Webhook received for unknown payment reference: %s",
+                payment_reference,
             )
+            await self.payment_repo.commit()
+            return
 
-            await self.payment_repo.update(
-                payment
+        if payment.provider != "PAYSTACK":
+            logger.warning(
+                "Ignoring non-Paystack payment webhook: %s",
+                payment_reference,
             )
+            await self.payment_repo.commit()
+            return
 
+        if payment.status == PaymentStatus.SUCCESS:
+            # Duplicate webhook: payment already confirmed.
+            await self.payment_repo.commit()
+            return
+
+        order = payment.order
+
+        if not order:
             raise HTTPException(
-                status_code=400,
-                detail="Payment has expired.",
+                status_code=404,
+                detail="Associated order was not found.",
             )
 
-        # --------------------------------------------------------
-        # VERIFY WITH MONNIFY
-        # --------------------------------------------------------
+        try:
+            result = await self._get_verified_provider_result(payment)
 
-        result = (
-            await self.monnify.verify_transaction(
-                payment_reference
-            )
-        )
-
-        # --------------------------------------------------------
-        # READ MONNIFY STATUS
-        # --------------------------------------------------------
-
-        payment_status = str(
-            result.get(
-                "paymentStatus",
-                "UNKNOWN",
-            )
-        ).upper()
-
-        # --------------------------------------------------------
-        # READ TRANSACTION REFERENCE
-        # --------------------------------------------------------
-
-        transaction_reference = (
-            result.get(
-                "transactionReference"
-            )
-        )
-
-        if transaction_reference:
-            payment.transaction_reference = (
-                transaction_reference
+            provider_status = self._validate_provider_transaction(
+                payment,
+                result,
             )
 
-        # --------------------------------------------------------
-        # READ PAYMENT METHOD
-        # --------------------------------------------------------
-
-        payment_method = (
-            result.get(
-                "paymentMethod"
-            )
-        )
-
-        if payment_method:
-            payment.payment_method = (
-                payment_method
-            )
-
-        # --------------------------------------------------------
-        # READ MONNIFY AMOUNT
-        #
-        # IMPORTANT:
-        # Monnify verification returns amountPaid.
-        # --------------------------------------------------------
-
-        monnify_amount = (
-            result.get(
-                "amountPaid"
-            )
-        )
-
-        # --------------------------------------------------------
-        # READ CURRENCY
-        # --------------------------------------------------------
-
-        monnify_currency = (
-            result.get(
-                "currencyCode"
-            )
-        )
-
-        # --------------------------------------------------------
-        # VALIDATE AMOUNT
-        # --------------------------------------------------------
-
-        if monnify_amount is not None:
-
-            verified_amount = Decimal(
-                str(monnify_amount)
-            )
-
-            expected_amount = Decimal(
-                str(payment.amount)
-            )
-
-            if verified_amount != expected_amount:
-
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "Payment amount does not "
-                        "match the order amount."
-                    ),
+            if provider_status != "success":
+                logger.warning(
+                    "Webhook transaction is not successful: %s",
+                    payment_reference,
                 )
+                await self.payment_repo.commit()
+                return
 
-            payment.amount = (
-                verified_amount
+            final_status = await self._apply_provider_result(
+                payment,
+                order,
+                result,
             )
 
-        # --------------------------------------------------------
-        # UPDATE CURRENCY
-        # --------------------------------------------------------
+            if final_status != "PAID":
+                await self.payment_repo.commit()
+                return
 
-        if monnify_currency:
-            payment.currency = (
-                monnify_currency
+            payment.webhook_payload = json.dumps(
+                webhook_payload,
+                default=str,
             )
 
-        # --------------------------------------------------------
-        # PAID
-        # --------------------------------------------------------
+            await self.payment_repo.update(payment)
 
-        if payment_status == "PAID":
+            # Commit payment and order status together.
+            await self.payment_repo.commit()
 
-            # Make absolutely sure we have an amount
-            # before marking the order as paid.
-
-            if monnify_amount is None:
-                raise HTTPException(
-                    status_code=502,
-                    detail=(
-                        "Monnify did not return "
-                        "the amount paid."
-                    ),
-                )
-
-            verified_amount = Decimal(
-                str(monnify_amount)
+            logger.info(
+                "Paystack payment confirmed: %s",
+                payment_reference,
             )
 
-            expected_amount = Decimal(
-                str(order.total)
-            )
-
-            if verified_amount != expected_amount:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        "Verified payment amount "
-                        "does not match the order total."
-                    ),
-                )
-
-            payment.status = (
-                PaymentStatus.SUCCESS
-            )
-
-            if not payment.paid_at:
-                payment.paid_at = (
-                    datetime.now(timezone.utc)
-                )
-
-            order.status = (
-                OrderStatus.PAID
-            )
-
-        # --------------------------------------------------------
-        # FAILED
-        # --------------------------------------------------------
-
-        elif payment_status in (
-            "FAILED",
-            "CANCELLED",
-        ):
-
-            payment.status = (
-                PaymentStatus.FAILED
-            )
-
-        # --------------------------------------------------------
-        # EXPIRED
-        # --------------------------------------------------------
-
-        elif payment_status == "EXPIRED":
-
-            payment.status = (
-                PaymentStatus.EXPIRED
-            )
-
-        # --------------------------------------------------------
-        # REVERSED
-        # --------------------------------------------------------
-
-        elif payment_status == "REVERSED":
-
-            payment.status = (
-                PaymentStatus.FAILED
-            )
-
-            # Do not leave an unpaid/reversed transaction
-            # marked as paid.
-
-            if order.status == OrderStatus.PAID:
-                order.status = (
-                    OrderStatus.PENDING
-                )
-
-        # --------------------------------------------------------
-        # PENDING / PARTIALLY PAID / OVERPAID
-        # --------------------------------------------------------
-
-        elif payment_status in (
-            "PENDING",
-            "PARTIALLY_PAID",
-            "OVERPAID",
-        ):
-
-            payment.status = (
-                PaymentStatus.PENDING
-            )
-
-        # --------------------------------------------------------
-        # UNKNOWN
-        # --------------------------------------------------------
-
-        else:
-
-            payment.status = (
-                PaymentStatus.PENDING
-            )
-
-        # --------------------------------------------------------
-        # SAVE PAYMENT + ORDER
-        # --------------------------------------------------------
-
-        await self.payment_repo.update(
-            payment
-        )
-
-        # --------------------------------------------------------
-        # RESPONSE
-        # --------------------------------------------------------
-
-        return VerifyPaymentResponse(
-            payment_uuid=str(
-                payment.uuid
-            ),
-            order_uuid=str(
-                order.uuid
-            ),
-            order_number=(
-                order.order_number
-            ),
-            payment_reference=(
-                payment.reference
-            ),
-            transaction_reference=(
-                payment.transaction_reference
-            ),
-            amount=(
-                Decimal(
-                    str(payment.amount)
-                )
-                if payment.amount is not None
-                else None
-            ),
-            currency=payment.currency,
-            payment_status=payment_status,
-            payment_method=(
-                payment.payment_method
-            ),
-            order_status=(
-                order.status.value
-            ),
-        )
+        except Exception:
+            await self.payment_repo.rollback()
+            raise

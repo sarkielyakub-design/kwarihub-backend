@@ -1,4 +1,5 @@
-"""KWARIHUB - orders - router.py"""
+
+"""KWARIHUB - Orders Router."""
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +16,7 @@ from app.modules.orders.schemas import (
     UpdateOrderStatusRequest,
 )
 from app.modules.orders.service import OrderService
-from app.modules.payments.monnify import MonnifyClient
+from app.modules.payments.paystack import PaystackClient
 from app.modules.payments.repository import PaymentRepository
 from app.modules.product_variants.repository import ProductVariantRepository
 from app.modules.users.models import User
@@ -33,14 +34,14 @@ router = APIRouter(
 
 def get_service(
     db: AsyncSession = Depends(get_db),
-):
+) -> OrderService:
     return OrderService(
         order_repo=OrderRepository(db),
         order_item_repo=OrderItemRepository(db),
         cart_repo=CartRepository(db),
         variant_repo=ProductVariantRepository(db),
         payment_repo=PaymentRepository(db),
-        monnify=MonnifyClient(),
+        paystack=PaystackClient(),
     )
 
 
@@ -104,3 +105,17 @@ async def get_order(
 # UPDATE ORDER STATUS
 # ============================================================
 
+@router.patch(
+    "/{order_uuid}/status",
+    response_model=OrderResponse,
+)
+async def update_order_status(
+    order_uuid: str,
+    request: UpdateOrderStatusRequest,
+    current_user: User = Depends(get_current_user),
+    service: OrderService = Depends(get_service),
+):
+    return await service.update_status(
+        order_uuid,
+        request.status,
+    )

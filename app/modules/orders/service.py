@@ -1,5 +1,7 @@
 
-from decimal import Decimal
+"""KWARIHUB - Orders Service."""
+
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -11,7 +13,7 @@ from app.modules.order_items.repository import OrderItemRepository
 from app.modules.orders.models import Order, OrderStatus
 from app.modules.orders.repository import OrderRepository
 from app.modules.orders.schemas import CheckoutRequest
-from app.modules.payments.monnify import MonnifyClient
+from app.modules.payments.paystack import PaystackClient
 from app.modules.payments.repository import PaymentRepository
 from app.modules.payments.service import PaymentService
 from app.modules.product_variants.repository import (
@@ -30,21 +32,25 @@ class OrderService:
         cart_repo: CartRepository,
         variant_repo: ProductVariantRepository,
         payment_repo: PaymentRepository,
-        monnify: MonnifyClient,
+        paystack: PaystackClient,
     ):
         self.order_repo = order_repo
         self.order_item_repo = order_item_repo
         self.cart_repo = cart_repo
         self.variant_repo = variant_repo
         self.payment_repo = payment_repo
-        self.monnify = monnify
+        self.paystack = paystack
+
+    # ==========================================================
+    # CHECKOUT
+    # ==========================================================
 
     async def checkout(self, user, request: CheckoutRequest):
         db = self.order_repo.db
 
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         # GET USER CART
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         cart_items = await self.cart_repo.get_user_cart(user.id)
 
         if not cart_items:
@@ -53,9 +59,9 @@ class OrderService:
                 detail="Your cart is empty.",
             )
 
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         # LOCK AND VALIDATE COUPON
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         coupon_code = request.normalized_coupon_code()
         promotion = None
 
@@ -87,9 +93,9 @@ class OrderService:
                     detail="This coupon is not currently available.",
                 )
 
-        # --------------------------------------------------------
-        # VALIDATE CART AND CALCULATE SERVER-SIDE SUBTOTAL
-        # --------------------------------------------------------
+        # ------------------------------------------------------
+        # VALIDATE CART AND CALCULATE SUBTOTAL
+        # ------------------------------------------------------
         subtotal = Decimal("0.00")
         eligible_subtotal = Decimal("0.00")
         validated_items = []
@@ -100,7 +106,10 @@ class OrderService:
             if not variant:
                 raise HTTPException(
                     status_code=400,
-                    detail="A product variant in your cart no longer exists.",
+                    detail=(
+                        "A product variant in your cart "
+                        "no longer exists."
+                    ),
                 )
 
             if variant.is_deleted or not variant.is_active:
@@ -123,7 +132,11 @@ class OrderService:
 
             product = variant.product
 
-            if not product or product.is_deleted or not product.is_active:
+            if (
+                not product
+                or product.is_deleted
+                or not product.is_active
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Product for {variant.sku} is unavailable.",
@@ -131,16 +144,20 @@ class OrderService:
 
             line_total = (
                 Decimal(str(variant.price)) * item.quantity
-            ).quantize(Decimal("0.01"))
+            ).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP,
+            )
 
             subtotal += line_total
+
             validated_items.append(
                 (item, variant, product, line_total)
             )
 
             if promotion:
-                # A promotion applies to all products when neither
-                # target is set. If both are set, either match qualifies.
+                # If neither target is set, all products qualify.
+                # If both are set, either match qualifies.
                 eligible = (
                     promotion.product_id is None
                     and promotion.category_id is None
@@ -159,18 +176,22 @@ class OrderService:
                 if eligible:
                     eligible_subtotal += line_total
 
-        subtotal = subtotal.quantize(Decimal("0.01"))
-        eligible_subtotal = eligible_subtotal.quantize(
-            Decimal("0.01")
+        subtotal = subtotal.quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
         )
 
-        # --------------------------------------------------------
+        eligible_subtotal = eligible_subtotal.quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
+
+        # ------------------------------------------------------
         # CALCULATE DISCOUNT AND FINAL TOTAL
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         discount_amount = Decimal("0.00")
 
         if promotion:
-            # Recheck the usage limit while holding the coupon row lock.
             if (
                 promotion.usage_limit is not None
                 and promotion.usage_count >= promotion.usage_limit
@@ -186,9 +207,13 @@ class OrderService:
             )
 
         shipping_fee = Decimal("0.00")
+
         total = (
             subtotal - discount_amount + shipping_fee
-        ).quantize(Decimal("0.01"))
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP,
+        )
 
         if total <= Decimal("0.00"):
             raise HTTPException(
@@ -199,12 +224,9 @@ class OrderService:
                 ),
             )
 
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         # DATABASE WRITE TRANSACTION
-        #
-        # Any failure in order creation, order items, payment
-        # initialization, redemption, or commit triggers rollback.
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         try:
             order = Order(
                 order_number=f"KWR-{uuid4().hex[:10].upper()}",
@@ -221,7 +243,9 @@ class OrderService:
 
             await self.order_repo.create(order)
 
-            # Create order items.
+            # --------------------------------------------------
+            # CREATE ORDER ITEMS
+            # --------------------------------------------------
             order_items = []
 
             for item, variant, product, line_total in validated_items:
@@ -256,9 +280,11 @@ class OrderService:
                 await self.order_item_repo.create(order_item)
                 order_items.append(order_item)
 
-            # Initialize Monnify using the server-calculated total.
+            # --------------------------------------------------
+            # INITIALIZE PAYSTACK
+            # --------------------------------------------------
             payment_service = PaymentService(
-                monnify=self.monnify,
+                paystack=self.paystack,
                 payment_repo=self.payment_repo,
             )
 
@@ -272,7 +298,9 @@ class OrderService:
                 redirect_url=request.redirect_url,
             )
 
-            # Record coupon redemption in the same database transaction.
+            # --------------------------------------------------
+            # RECORD COUPON REDEMPTION
+            # --------------------------------------------------
             if promotion:
                 promotion.usage_count += 1
 
@@ -286,17 +314,20 @@ class OrderService:
 
                 db.add(redemption)
 
-            # Commit the order, items, payment, and redemption together.
+            # --------------------------------------------------
+            # COMMIT COMPLETE CHECKOUT
+            # --------------------------------------------------
+            # Order, items, payment and coupon redemption
+            # are committed together.
             await self.order_repo.commit()
 
         except Exception:
-            # Roll back all pending local database changes.
             await db.rollback()
             raise
 
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         # CHECKOUT RESPONSE
-        # --------------------------------------------------------
+        # ------------------------------------------------------
         return {
             "uuid": order.uuid,
             "order_number": order.order_number,
@@ -326,8 +357,16 @@ class OrderService:
             "currency": payment.currency,
         }
 
+    # ==========================================================
+    # MY ORDERS
+    # ==========================================================
+
     async def my_orders(self, user_id: int):
         return await self.order_repo.get_user_orders(user_id)
+
+    # ==========================================================
+    # GET ORDER
+    # ==========================================================
 
     async def get_order(self, uuid: str, user_id: int):
         order = await self.order_repo.get_by_uuid(uuid)
@@ -346,7 +385,15 @@ class OrderService:
 
         return order
 
-    async def update_status(self, uuid: str, status: OrderStatus):
+    # ==========================================================
+    # UPDATE ORDER STATUS
+    # ==========================================================
+
+    async def update_status(
+        self,
+        uuid: str,
+        status: OrderStatus,
+    ):
         order = await self.order_repo.get_by_uuid(uuid)
 
         if not order:
@@ -356,4 +403,5 @@ class OrderService:
             )
 
         order.status = status
+
         return await self.order_repo.update(order)
