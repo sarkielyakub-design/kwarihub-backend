@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db
+from app.modules.auth.authorization import require_role
 from app.modules.auth.dependencies import get_current_user
 from app.modules.cart.repository import CartRepository
 from app.modules.order_items.repository import OrderItemRepository
@@ -112,7 +113,7 @@ async def get_order(
 async def update_order_status(
     order_uuid: str,
     request: UpdateOrderStatusRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("admin")),
     service: OrderService = Depends(get_service),
 ):
     return await service.update_status(

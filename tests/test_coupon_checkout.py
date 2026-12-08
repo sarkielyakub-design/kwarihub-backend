@@ -122,7 +122,7 @@ async def test_coupon_checkout_calculates_discount_without_live_payment(
         cart_repo=cart_repo,
         variant_repo=variant_repo,
         payment_repo=payment_repo,
-        monnify=MagicMock(),
+        paystack=MagicMock(),
     )
 
     request = CheckoutRequest(

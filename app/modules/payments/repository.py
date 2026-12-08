@@ -1,6 +1,4 @@
 
-"""KWARIHUB - Payments Repository."""
-
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -29,11 +27,6 @@ class PaymentRepository:
         return result.scalar_one_or_none()
 
     async def get_by_reference_for_update(self, reference: str):
-        """
-        Lock payment row during webhook processing.
-
-        Helps prevent concurrent payment updates.
-        """
         result = await self.db.execute(
             select(Payment)
             .options(selectinload(Payment.order))
@@ -42,6 +35,7 @@ class PaymentRepository:
                 Payment.is_deleted.is_(False),
             )
             .with_for_update(of=Payment)
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
