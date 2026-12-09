@@ -95,7 +95,7 @@ async def test_checkout_rolls_back_when_payment_initialization_fails(
         cart_repo=cart_repo,
         variant_repo=variant_repo,
         payment_repo=payment_repo,
-        monnify=MagicMock(),
+        paystack=MagicMock(),
     )
 
     request = CheckoutRequest(

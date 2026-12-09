@@ -3,6 +3,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from typing import List, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,8 +17,15 @@ class OrderStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class CheckoutLine(BaseModel):
+    variant_uuid: UUID
+    quantity: int = Field(gt=0)
+
+
 class CheckoutRequest(BaseModel):
-    shipping_address: str = Field(..., min_length=10)
+    shipping_address: str = Field(..., min_length=10, max_length=500)
+    items: list[CheckoutLine] | None = Field(default=None, min_length=1, max_length=100)
+    idempotency_key: UUID | None = None
     redirect_url: str
     coupon_code: Optional[str] = Field(
         default=None,

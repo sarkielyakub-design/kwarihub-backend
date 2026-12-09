@@ -2,7 +2,8 @@
 """KWARIHUB - Orders Service."""
 
 from decimal import Decimal, ROUND_HALF_UP
-from uuid import uuid4
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -13,6 +14,7 @@ from app.modules.order_items.repository import OrderItemRepository
 from app.modules.orders.models import Order, OrderStatus
 from app.modules.orders.repository import OrderRepository
 from app.modules.orders.schemas import CheckoutRequest
+from app.modules.payments.models import PaymentStatus
 from app.modules.payments.paystack import PaystackClient
 from app.modules.payments.repository import PaymentRepository
 from app.modules.payments.service import PaymentService
@@ -22,6 +24,7 @@ from app.modules.product_variants.repository import (
 from app.modules.promotions.models import Promotion
 from app.modules.promotions.redemption_model import PromotionRedemption
 from app.modules.promotions.service import PromotionService
+from app.modules.users.models import User
 
 
 class OrderService:
@@ -48,10 +51,40 @@ class OrderService:
     async def checkout(self, user, request: CheckoutRequest):
         db = self.order_repo.db
 
-        # ------------------------------------------------------
-        # GET USER CART
-        # ------------------------------------------------------
-        cart_items = await self.cart_repo.get_user_cart(user.id)
+        order_uuid = None
+        if request.idempotency_key:
+            # Serialize retries for this buyer before reading or creating the order.
+            await db.scalar(select(User.id).where(User.id == user.id).with_for_update())
+            order_uuid = str(uuid5(
+                NAMESPACE_URL, f"kwarihub/checkout/{user.id}/{request.idempotency_key}"
+            ))
+            existing = await self.order_repo.get_by_uuid(order_uuid)
+            if existing:
+                payment = existing.payment
+                checkout_url = (
+                    payment.checkout_url
+                    if payment.status == PaymentStatus.PENDING
+                    else None
+                )
+                return self._checkout_response(
+                    existing, existing.items, payment, payment.reference, checkout_url
+                )
+
+        if request.items is None:
+            cart_items = await self.cart_repo.get_user_cart(user.id)
+        else:
+            quantities = {}
+            for line in request.items:
+                variant_uuid = str(line.variant_uuid)
+                quantities[variant_uuid] = quantities.get(variant_uuid, 0) + line.quantity
+
+            cart_items = [
+                SimpleNamespace(
+                    variant=await self.variant_repo.get_by_uuid(variant_uuid),
+                    quantity=quantity,
+                )
+                for variant_uuid, quantity in quantities.items()
+            ]
 
         if not cart_items:
             raise HTTPException(
@@ -229,6 +262,7 @@ class OrderService:
         # ------------------------------------------------------
         try:
             order = Order(
+                uuid=order_uuid,
                 order_number=f"KWR-{uuid4().hex[:10].upper()}",
                 buyer_id=user.id,
                 subtotal=subtotal,
@@ -328,8 +362,15 @@ class OrderService:
         # ------------------------------------------------------
         # CHECKOUT RESPONSE
         # ------------------------------------------------------
+        return self._checkout_response(
+            order, order_items, payment, payment.payment_reference, payment.checkout_url
+        )
+
+    @staticmethod
+    def _checkout_response(order, order_items, payment, reference, checkout_url):
         return {
             "uuid": order.uuid,
+            "created_at": order.created_at,
             "order_number": order.order_number,
             "subtotal": order.subtotal,
             "discount_amount": order.discount_amount,
@@ -350,9 +391,9 @@ class OrderService:
                 }
                 for item in order_items
             ],
-            "payment_reference": payment.payment_reference,
+            "payment_reference": reference,
             "transaction_reference": payment.transaction_reference,
-            "checkout_url": payment.checkout_url,
+            "checkout_url": checkout_url,
             "amount": payment.amount,
             "currency": payment.currency,
         }
@@ -402,6 +443,10 @@ class OrderService:
                 detail="Order not found.",
             )
 
-        order.status = status
+        if status in {
+            OrderStatus.PAID, OrderStatus.PROCESSING, OrderStatus.SHIPPED, OrderStatus.DELIVERED,
+        } and (order.payment is None or order.payment.status != PaymentStatus.SUCCESS):
+            raise HTTPException(status_code=409, detail="Order payment has not been verified.")
 
+        order.status = status
         return await self.order_repo.update(order)
